@@ -1,0 +1,15 @@
+{
+  "name": "dolphin-marz-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vercel dev",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "@vercel/node": "^4.0.0",
+    "typescript": "^5.8.3"
+  }
+}
