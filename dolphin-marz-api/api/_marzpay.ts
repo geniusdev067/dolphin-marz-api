@@ -49,9 +49,33 @@ export function marzReference(payload: any): string | null {
 export function marzStatus(payload: any): MarzPaymentStatus {
   const { transaction } = marzPayload(payload);
   const status = String(transaction?.status || payload?.status || "").toLowerCase();
-  if (["completed", "success", "successful"].includes(status)) return "successful";
+  if (["completed", "success", "successful", "paid"].includes(status)) return "successful";
   if (["failed", "failure", "cancelled", "canceled", "rejected", "expired"].includes(status)) return "failed";
   return "pending";
+}
+
+export function marzAmount(payload: any): number | null {
+  const { transaction, collection } = marzPayload(payload);
+  const raw =
+    transaction?.amount ??
+    collection?.amount?.raw ??
+    collection?.amount ??
+    payload?.amount ??
+    null;
+  const num = Number(raw);
+  return raw !== null && Number.isFinite(num) && num > 0 ? num : null;
+}
+
+export function marzPhone(payload: any): string | null {
+  const { transaction, collection } = marzPayload(payload);
+  const raw = transaction?.phone_number || collection?.phone_number || payload?.phone_number || payload?.phone || null;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}
+
+export function marzMetadata(payload: any): Record<string, any> {
+  const { transaction, collection } = marzPayload(payload);
+  const meta = transaction?.metadata || collection?.metadata || payload?.metadata;
+  return meta && typeof meta === "object" ? meta : {};
 }
 
 export function marzErrorMessage(payload: any): string {
