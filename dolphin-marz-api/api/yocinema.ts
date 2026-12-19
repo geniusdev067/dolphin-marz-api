@@ -170,11 +170,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       if (episode) streamUrl.searchParams.set("episode", String(episode));
       if (mode === "download") streamUrl.searchParams.set("type", "translated");
 
-      const streamRes = await fetch(streamUrl.toString(), {
-        headers,
-        signal: AbortSignal.timeout(15000),
-      });
-      const streamJson = await streamRes.json().catch(() => null);
+      let streamRes: Response | null = null;
+      let streamJson: any = null;
+      let lastFetchErr: any = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          streamRes = await fetch(streamUrl.toString(), {
+            headers,
+            signal: AbortSignal.timeout(25000),
+          });
+          streamJson = await streamRes.json().catch(() => null);
+          if (streamRes.ok || ![502, 503, 504].includes(streamRes.status) || attempt === 1) {
+            break;
+          }
+        } catch (err) {
+          lastFetchErr = err;
+          if (attempt === 1) throw err;
+        }
+      }
+
+      if (!streamRes) {
+        throw lastFetchErr || new Error("Unable to reach video provider.");
+      }
 
       if (!streamRes.ok || !streamJson?.success) {
         return res.status(streamRes.status >= 400 ? streamRes.status : 502).json({
@@ -183,18 +200,40 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
 
       const data = streamJson.data || {};
+      const sourceUrls = Array.isArray(data.sources)
+        ? data.sources.map((s: any) => (typeof s === "string" ? s : s?.url || s?.file || ""))
+        : [];
+      const mirrorUrls = Array.isArray(data.mirrors)
+        ? data.mirrors.map((m: any) => (typeof m === "string" ? m : m?.url || ""))
+        : [];
+      const candidates = [
+        data.streamUrl,
+        data.stream_url,
+        data.hlsUrl,
+        data.hls_url,
+        data.playUrl,
+        data.url,
+        data.downloadUrl,
+        data.download_url,
+        ...sourceUrls,
+        ...mirrorUrls,
+      ]
+        .filter((u): u is string => typeof u === "string" && /^https?:\/\//i.test(u.trim()))
+        .map((u) => u.trim());
+      const uniqueUrls = Array.from(new Set(candidates));
+
       const resolvedStream =
-        data.streamUrl ||
-        data.stream_url ||
-        data.playUrl ||
-        data.url ||
-        (mode === "download" ? data.downloadUrl || data.download_url : "");
+        mode === "download"
+          ? data.downloadUrl || data.download_url || uniqueUrls[0]
+          : data.streamUrl || data.stream_url || data.hlsUrl || data.playUrl || data.url || uniqueUrls[0];
       const resolvedDownload =
         data.downloadUrl || data.download_url || resolvedStream;
+      const fallbackUrls = uniqueUrls.filter((u) => u !== resolvedStream);
 
       return res.status(200).json({
         stream_url: resolvedStream || null,
         download_url: resolvedDownload || null,
+        fallback_urls: fallbackUrls,
       });
     }
 
