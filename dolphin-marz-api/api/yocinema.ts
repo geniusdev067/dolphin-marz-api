@@ -1,4 +1,5 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
+import { Readable } from "stream";
 import { applyCors } from "./_marzpay";
 
 const YOCINEMA_BASE = "https://api.yocinema.cc.cd/api/v1";
@@ -11,6 +12,57 @@ function yocinemaHeaders(): Record<string, string> {
     headers.Authorization = apiKey.startsWith("Bearer ") ? apiKey : `Bearer ${apiKey}`;
   }
   return headers;
+}
+
+function getSafeApiBase(req: VercelRequest): string {
+  const configured = (process.env.PUBLIC_API_URL || "").trim().replace(/\/+$/, "");
+  if (configured) return configured;
+  const rawHost = String(req.headers["x-forwarded-host"] || req.headers.host || "").split(",")[0].trim();
+  const safeHost = /^[a-z0-9.-]+(:\d+)?$/i.test(rawHost) ? rawHost : "";
+  const proto = String(req.headers["x-forwarded-proto"] || "https").split(",")[0].trim() === "http" ? "http" : "https";
+  return safeHost ? `${proto}://${safeHost}` : "";
+}
+
+function isYocinemaProtectedUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.hostname.toLowerCase() === "api.yocinema.cc.cd" &&
+      /\/(play|stream|download)(\/|$)/i.test(parsed.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function resolveProtectedRedirect(url: string, headers: Record<string, string>): Promise<string | null> {
+  try {
+    const probe = await fetch(url, {
+      method: "GET",
+      headers: {
+        ...headers,
+        Accept: "*/*",
+        Range: "bytes=0-0",
+      },
+      redirect: "manual",
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if ([301, 302, 303, 307, 308].includes(probe.status)) {
+      const location = probe.headers.get("location");
+      if (location) {
+        const resolved = new URL(location, url).toString();
+        if (/^https?:\/\//i.test(resolved) && !isYocinemaProtectedUrl(resolved)) {
+          return resolved;
+        }
+      }
+    }
+    // Drain/cancel body if server returned media directly instead of redirecting.
+    void probe.body?.cancel().catch(() => {});
+  } catch {
+    // Fall back to the authenticated server proxy URL.
+  }
+  return null;
 }
 
 function parseGenres(raw: unknown): string[] {
@@ -66,7 +118,7 @@ function normalizeMovie(m: any, detail?: any) {
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (applyCors(req, res)) return;
 
-  if (req.method !== "GET" && req.method !== "POST") {
+  if (req.method !== "GET" && req.method !== "POST" && req.method !== "HEAD") {
     return res.status(405).json({ error: "Method not allowed." });
   }
 
@@ -81,6 +133,93 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const headers = yocinemaHeaders();
 
   try {
+    if (action === "play") {
+      const apiKey = (process.env.UDC_YOCINEMA_API_KEY || "").trim();
+      if (!apiKey) {
+        return res.status(503).json({
+          error: "UDC_YOCINEMA_API_KEY is not configured in Vercel environment variables.",
+        });
+      }
+
+      const id = String(req.query.id || "").trim();
+      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+        return res.status(400).json({ error: "Invalid movie ID." });
+      }
+
+      const playType = String(req.query.type || "translated").trim() || "translated";
+      const season = req.query.season ? String(req.query.season).trim() : "";
+      const episode = req.query.episode ? String(req.query.episode).trim() : "";
+
+      const upstreamUrl = new URL(`${YOCINEMA_BASE}/movies/${encodeURIComponent(id)}/play`);
+      upstreamUrl.searchParams.set("type", playType);
+      if (season && /^\d+$/.test(season)) upstreamUrl.searchParams.set("season", season);
+      if (episode && /^\d+$/.test(episode)) upstreamUrl.searchParams.set("episode", episode);
+
+      const upstreamHeaders: Record<string, string> = {
+        ...headers,
+        Accept: "*/*",
+      };
+      if (typeof req.headers.range === "string" && req.headers.range.trim()) {
+        upstreamHeaders.Range = req.headers.range.trim();
+      }
+
+      const upstreamRes = await fetch(upstreamUrl.toString(), {
+        method: req.method === "HEAD" ? "HEAD" : "GET",
+        headers: upstreamHeaders,
+        redirect: "manual",
+        signal: AbortSignal.timeout(25000),
+      });
+
+      if ([301, 302, 303, 307, 308].includes(upstreamRes.status)) {
+        const location = upstreamRes.headers.get("location");
+        if (location) {
+          const target = new URL(location, upstreamUrl.toString()).toString();
+          if (/^https?:\/\//i.test(target) && !isYocinemaProtectedUrl(target)) {
+            res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+            res.setHeader("Location", target);
+            return res.status(302).end();
+          }
+        }
+      }
+
+      if (!upstreamRes.ok) {
+        const errText = await upstreamRes.text().catch(() => "");
+        let errMessage = "Unable to play video stream.";
+        try {
+          const parsed = JSON.parse(errText);
+          errMessage = parsed?.data?.error || parsed?.message || errMessage;
+        } catch {
+          // Non-JSON error body
+        }
+        return res.status(upstreamRes.status >= 400 ? upstreamRes.status : 502).json({
+          error: errMessage,
+        });
+      }
+
+      res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+      res.setHeader("Cache-Control", "no-store");
+      for (const h of ["content-type", "content-length", "content-range", "accept-ranges"]) {
+        const val = upstreamRes.headers.get(h);
+        if (val) res.setHeader(h, val);
+      }
+
+      res.status(upstreamRes.status);
+      if (req.method === "HEAD" || !upstreamRes.body) {
+        return res.end();
+      }
+
+      const nodeStream = Readable.fromWeb(upstreamRes.body as any);
+      req.on("close", () => {
+        nodeStream.destroy();
+      });
+      nodeStream.on("error", () => {
+        if (!res.headersSent) res.status(502);
+        res.end();
+      });
+      nodeStream.pipe(res);
+      return;
+    }
+
     if (action === "sync") {
       const page = Math.max(1, Number(req.query.page || body.page || 1));
       const limit = Math.min(25, Math.max(1, Number(req.query.limit || body.limit || 20)));
@@ -159,7 +298,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }
 
       const id = String(req.query.id || body.id || "").trim();
-      if (!id) return res.status(400).json({ error: "Movie ID is required." });
+      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+        return res.status(400).json({ error: "Invalid movie ID." });
+      }
 
       const season = req.query.season || body.season;
       const episode = req.query.episode || body.episode;
@@ -222,18 +363,45 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         .map((u) => u.trim());
       const uniqueUrls = Array.from(new Set(candidates));
 
-      const resolvedStream =
+      let resolvedStream =
         mode === "download"
-          ? data.downloadUrl || data.download_url || uniqueUrls[0]
-          : data.streamUrl || data.stream_url || data.hlsUrl || data.playUrl || data.url || uniqueUrls[0];
-      const resolvedDownload =
-        data.downloadUrl || data.download_url || resolvedStream;
-      const fallbackUrls = uniqueUrls.filter((u) => u !== resolvedStream);
+          ? data.downloadUrl || data.download_url || uniqueUrls[0] || ""
+          : data.streamUrl || data.stream_url || data.hlsUrl || data.playUrl || data.url || uniqueUrls[0] || "";
+      let resolvedDownload = data.downloadUrl || data.download_url || resolvedStream;
+      const fallbackUrls = uniqueUrls.filter((u) => u !== resolvedStream && !isYocinemaProtectedUrl(u));
+
+      // YoCinema /play URLs require x-api-key, which browser <video> tags cannot send.
+      // Resolve redirects server-side first (fast direct CDN), or fall back to our authenticated proxy.
+      if (resolvedStream && isYocinemaProtectedUrl(resolvedStream)) {
+        const parsedPlay = new URL(resolvedStream);
+        const playType = parsedPlay.searchParams.get("type") || "translated";
+        const playSeason = parsedPlay.searchParams.get("season") || (season ? String(season) : "");
+        const playEpisode = parsedPlay.searchParams.get("episode") || (episode ? String(episode) : "");
+        const apiBase = getSafeApiBase(req);
+        const proxyParams = new URLSearchParams({
+          action: "play",
+          id,
+          type: playType,
+          ...(playSeason ? { season: playSeason } : {}),
+          ...(playEpisode ? { episode: playEpisode } : {}),
+        });
+        const proxyUrl = apiBase ? `${apiBase}/api/yocinema?${proxyParams.toString()}` : "";
+
+        const directCdnUrl = await resolveProtectedRedirect(resolvedStream, headers);
+        if (directCdnUrl) {
+          resolvedStream = directCdnUrl;
+          resolvedDownload = directCdnUrl;
+          if (proxyUrl) fallbackUrls.push(proxyUrl);
+        } else if (proxyUrl) {
+          resolvedStream = proxyUrl;
+          resolvedDownload = proxyUrl;
+        }
+      }
 
       return res.status(200).json({
         stream_url: resolvedStream || null,
         download_url: resolvedDownload || null,
-        fallback_urls: fallbackUrls,
+        fallback_urls: Array.from(new Set(fallbackUrls)),
       });
     }
 
