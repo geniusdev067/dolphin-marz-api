@@ -2,16 +2,123 @@ import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { createHmac, timingSafeEqual } from "crypto";
 import { Readable } from "stream";
 import { applyCors } from "./_marzpay";
-import { verifyFirebaseIdToken } from "./_firebase";
+import { verifyFirebaseIdToken, firestoreGetDoc } from "./_firebase";
 
-const UGMOV_ORIGIN = "https://movapi.ugbigbrands.com";
-const UGMOV_BASE = `${UGMOV_ORIGIN}/stream`;
+const DEFAULT_UGMOV_ORIGIN = "https://movapi.ugbigbrands.com";
+const ALLOWED_UGMOV_HOST = "movapi.ugbigbrands.com";
+const ADMIN_UID = "jmGDMbBgH8bvYTUUWucGbm3iMWU2";
 const SIGNED_URL_TTL_SEC = 4 * 60 * 60; // 4 hours per playback session
+const ALLOWED_FEEDS = new Set(["dashboard", "non_translated_new", "non_translated", "search"]);
+const SXE_RE = /^(.*?)[\s._:—-]+S(\d{1,2})E(\d{1,3})$/i;
 
 type UgmovKind = "hls" | "stream" | "download" | "dl";
 
+function getUgmovOrigin(): string {
+  const configured = (process.env.UGMOV_API_URL || "").trim().replace(/\/+$/, "");
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === "https:" && parsed.hostname.toLowerCase() === ALLOWED_UGMOV_HOST) {
+        return parsed.origin;
+      }
+    } catch {
+      // fall through to default allowlisted origin
+    }
+  }
+  return DEFAULT_UGMOV_ORIGIN;
+}
+
+const UGMOV_ORIGIN = getUgmovOrigin();
+const UGMOV_BASE = `${UGMOV_ORIGIN}/stream`;
+
 function getUgmovKey(): string {
   return (process.env.UGMOV_API_KEY || "").trim();
+}
+
+async function isAdminCaller(uid: string): Promise<boolean> {
+  if (uid === ADMIN_UID) return true;
+  try {
+    const profile = await firestoreGetDoc("profiles", uid);
+    return Boolean(profile && profile.role === "admin");
+  } catch {
+    return false;
+  }
+}
+
+interface CleanCatalogItem {
+  id: string;
+  stream_id: string;
+  title: string;
+  vj: string;
+  hls: boolean;
+  dl: boolean;
+  size: string;
+  type: "movie" | "series";
+}
+
+function collectRawEntries(payload: any): any[] {
+  if (!payload) return [];
+  if (Array.isArray(payload)) return payload;
+  if (typeof payload !== "object") return [];
+
+  const buckets: any[] = [];
+  const directKeys = ["data", "movies", "results", "items", "latest", "trending", "featured", "new", "recent", "translated", "non_translated"];
+  for (const key of directKeys) {
+    const val = payload[key];
+    if (Array.isArray(val)) {
+      buckets.push(...val);
+    } else if (val && typeof val === "object") {
+      buckets.push(...collectRawEntries(val));
+    }
+  }
+  if (buckets.length === 0) {
+    for (const val of Object.values(payload)) {
+      if (Array.isArray(val)) buckets.push(...val);
+    }
+  }
+  return buckets;
+}
+
+function normalizeUpstreamMovie(raw: any, feed: string): CleanCatalogItem | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rawId = String(raw.stream_id || raw.movie_id || raw.id || "").trim();
+  const cleanId = rawId.replace(/^ugmov-/i, "").trim();
+  if (!/^[a-zA-Z0-9_-]{2,64}$/.test(cleanId)) return null;
+
+  const title = String(raw.title || raw.name || "").trim().slice(0, 200);
+  if (!title) return null;
+
+  const vj = String(raw.vj || raw.vj_name || raw.vjName || raw.translator || "").trim().slice(0, 80);
+  const isNonTranslated =
+    feed === "non_translated" || feed === "non_translated_new" || cleanId.startsWith("nt-");
+  const hls = Boolean(raw.hls || raw.is_hls || isNonTranslated);
+  const dl = Boolean(raw.dl || raw.download_only);
+  const size = String(raw.size || raw.file_size || "").trim().slice(0, 40);
+  const rawType = String(raw.type || raw.media_type || "").toLowerCase();
+  const type: "movie" | "series" =
+    rawType === "series" || rawType === "tv" || SXE_RE.test(title) ? "series" : "movie";
+
+  // Intentionally omit any upstream poster/backdrop/TMDB links so the website uses its own TMDB lookup.
+  return { id: cleanId, stream_id: cleanId, title, vj, hls, dl, size, type };
+}
+
+function buildCatalogCandidates(origin: string, feed: string, query: string, page: number, apiKey: string): string[] {
+  const paths: string[] = [];
+  if (feed === "search") {
+    paths.push(`/search?q=${encodeURIComponent(query)}`);
+  } else if (feed === "non_translated_new") {
+    paths.push("/api/non-translated/new", `/api/non-translated?page=${page}`);
+  } else if (feed === "non_translated") {
+    paths.push(`/api/non-translated?page=${page}`, "/api/non-translated");
+  } else {
+    paths.push("/dashboard", `/api/movies?page=${page}`, "/api/latest");
+  }
+
+  return paths.map((p) => {
+    const u = new URL(`${origin}${p}`);
+    u.searchParams.set("apikey", apiKey);
+    return u.toString();
+  });
 }
 
 function getSigningSecret(): string {
@@ -143,11 +250,80 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     });
   }
 
-  // POST issues a short-lived signed URL ONLY for signed-in users (keeps UGMOV_API_KEY private).
+  // POST handles: (1) admin catalog/search import, and (2) signed playback URL grants for signed-in users.
   if (req.method === "POST") {
     try {
-      await verifyFirebaseIdToken(req.headers.authorization);
+      const user = await verifyFirebaseIdToken(req.headers.authorization);
       const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
+
+      if (body.action === "catalog") {
+        const isAdmin = await isAdminCaller(user.uid);
+        if (!isAdmin) {
+          return res.status(403).json({ error: "Admin access required." });
+        }
+
+        const feed = String(body.feed || "dashboard").trim();
+        if (!ALLOWED_FEEDS.has(feed)) {
+          return res.status(400).json({ error: "Invalid feed option." });
+        }
+
+        const query = String(body.query || "").trim().slice(0, 100);
+        if (feed === "search" && query.length < 2) {
+          return res.status(400).json({ error: "Enter at least 2 characters to search." });
+        }
+
+        const rawPage = Number(body.page || 1);
+        const page = Number.isFinite(rawPage) ? Math.max(1, Math.min(50, Math.floor(rawPage))) : 1;
+
+        const candidates = buildCatalogCandidates(UGMOV_ORIGIN, feed, query, page, apiKey);
+        let payload: any = null;
+        let lastStatus = 0;
+
+        for (const candidateUrl of candidates) {
+          const upstreamRes = await fetch(candidateUrl, {
+            method: "GET",
+            headers: {
+              Accept: "application/json",
+              "x-api-key": apiKey,
+            },
+            signal: AbortSignal.timeout(20000),
+          });
+          lastStatus = upstreamRes.status;
+          if (!upstreamRes.ok) {
+            await upstreamRes.body?.cancel().catch(() => {});
+            continue;
+          }
+          const ct = (upstreamRes.headers.get("content-type") || "").toLowerCase();
+          if (!ct.includes("application/json")) {
+            await upstreamRes.body?.cancel().catch(() => {});
+            continue;
+          }
+          payload = await upstreamRes.json().catch(() => null);
+          if (payload) break;
+        }
+
+        if (!payload) {
+          return res.status(502).json({
+            error:
+              lastStatus === 401 || lastStatus === 403
+                ? "UGMOV_API_KEY was rejected by movapi.ugbigbrands.com."
+                : "Could not fetch movies from UG Mov API right now.",
+          });
+        }
+
+        const seen = new Set<string>();
+        const items: CleanCatalogItem[] = [];
+        for (const raw of collectRawEntries(payload)) {
+          const normalized = normalizeUpstreamMovie(raw, feed);
+          if (!normalized || seen.has(normalized.id)) continue;
+          seen.add(normalized.id);
+          items.push(normalized);
+          if (items.length >= 150) break;
+        }
+
+        return res.status(200).json({ feed, items });
+      }
+
       const id = String(body.id || "").trim();
       if (!/^[a-zA-Z0-9_-]{3,64}$/.test(id)) {
         return res.status(400).json({ error: "Invalid movie ID." });
