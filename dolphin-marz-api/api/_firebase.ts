@@ -396,6 +396,8 @@ export async function activateVerifiedPayment(params: {
   reference: string;
   transactionId?: string | null;
   paidAmount: number | null;
+  currency?: string | null;
+  paymentMethod?: string | null;
   phone?: string | null;
   paymentDoc: Record<string, any> | null;
   fallbackPlan?: string | null;
@@ -407,6 +409,9 @@ export async function activateVerifiedPayment(params: {
   const userId = String(paymentDoc?.user_id || params.fallbackUserId || "").trim();
   const planKey = String(paymentDoc?.plan || params.fallbackPlan || "").trim().toLowerCase();
   const email = String(paymentDoc?.email || params.fallbackEmail || "").trim() || null;
+  const paymentMethod = String(paymentDoc?.payment_method || params.paymentMethod || "mobile_money")
+    .trim()
+    .toLowerCase();
 
   if (!userId || !planKey || planKey === "free") {
     throw new Error("Verified payment is missing user or plan details.");
@@ -428,16 +433,22 @@ export async function activateVerifiedPayment(params: {
   }
 
   const plan = await fetchPlanByKey(planKey);
+  const currency = String(paymentDoc?.currency || params.currency || plan?.currency || "UGX")
+    .trim()
+    .toUpperCase();
+  const isUsd = currency === "USD";
+  const roundAmt = (n: number) => (isUsd ? Math.round(n * 100) / 100 : Math.round(n));
+
   const expectedAmount =
     Number(paymentDoc?.amount || 0) > 0
-      ? Math.round(Number(paymentDoc!.amount))
-      : plan && plan.price > 0
-        ? Math.round(plan.price * 1.18)
+      ? roundAmt(Number(paymentDoc!.amount))
+      : plan && plan.price > 0 && String(plan.currency || "UGX").toUpperCase() === currency
+        ? roundAmt(plan.price * 1.18)
         : 0;
 
   if (expectedAmount > 0 && paidAmount !== null && Number.isFinite(paidAmount)) {
-    // Allow 1 UGX rounding tolerance only.
-    if (Math.round(paidAmount) < expectedAmount - 1) {
+    const tolerance = isUsd ? 0.01 : 1;
+    if (paidAmount < expectedAmount - tolerance) {
       throw new Error("Paid amount is less than the required plan price.");
     }
   }
@@ -449,7 +460,8 @@ export async function activateVerifiedPayment(params: {
   const now = new Date();
   const startDate = now.toISOString();
   const endDate = new Date(now.getTime() + durationDays * 86400_000).toISOString();
-  const finalAmount = expectedAmount || (paidAmount && Number.isFinite(paidAmount) ? Math.round(paidAmount) : 0);
+  const finalAmount =
+    expectedAmount || (paidAmount && Number.isFinite(paidAmount) ? roundAmt(paidAmount) : 0);
   const finalPhone = String(phone || paymentDoc?.phone || "").trim();
 
   await firestorePatchDoc("payments", reference, {
@@ -458,8 +470,10 @@ export async function activateVerifiedPayment(params: {
     ...(email ? { email } : {}),
     plan: planKey,
     amount: finalAmount,
+    currency,
+    payment_method: paymentMethod,
     duration_days: durationDays,
-    phone: finalPhone,
+    ...(finalPhone ? { phone: finalPhone } : {}),
     reference,
     ...(transactionId ? { marzpay_transaction_id: transactionId } : {}),
     status: "successful",
@@ -475,7 +489,9 @@ export async function activateVerifiedPayment(params: {
     ...(email ? { email } : {}),
     plan: planKey,
     amount: finalAmount,
-    phone: finalPhone,
+    currency,
+    payment_method: paymentMethod,
+    ...(finalPhone ? { phone: finalPhone } : {}),
     reference,
     status: "active",
     trial_used: false,
