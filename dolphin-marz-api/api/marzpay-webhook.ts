@@ -1,12 +1,13 @@
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import {
   marzAmount,
-  marzFetch,
+  marzCurrency,
   marzMetadata,
   marzPhone,
   marzReference,
   marzStatus,
   marzTransactionId,
+  marzVerifyTransaction,
 } from "./_marzpay";
 import {
   activateVerifiedPayment,
@@ -46,14 +47,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const lookupId = transactionId || reference!;
     // Never trust webhook body status directly — always re-verify with MarzPay API.
-    let result = await marzFetch(`transactions/${encodeURIComponent(lookupId)}`, {
-      method: "GET",
-    });
-    if (!result.ok && reference && lookupId !== reference) {
-      result = await marzFetch(`transactions/${encodeURIComponent(reference)}`, {
-        method: "GET",
-      });
-    }
+    const result = await marzVerifyTransaction(lookupId, reference);
 
     if (!result.ok) {
       return res.status(502).json({ error: "Could not verify transaction with MarzPay." });
@@ -69,6 +63,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         reference: verifiedRef,
         transactionId: marzTransactionId(result.data) || transactionId,
         paidAmount: marzAmount(result.data),
+        currency: marzCurrency(result.data) || (typeof paymentDoc?.currency === "string" ? paymentDoc.currency : null),
+        paymentMethod:
+          (typeof paymentDoc?.payment_method === "string" ? paymentDoc.payment_method : null) ||
+          (typeof meta.paymentMethod === "string" ? meta.paymentMethod : null),
         phone: marzPhone(result.data),
         paymentDoc,
         fallbackPlan: typeof meta.plan === "string" ? meta.plan : null,
