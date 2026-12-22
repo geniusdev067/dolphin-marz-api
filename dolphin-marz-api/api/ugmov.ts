@@ -32,7 +32,61 @@ const UGMOV_ORIGIN = getUgmovOrigin();
 const UGMOV_BASE = `${UGMOV_ORIGIN}/stream`;
 
 function getUgmovKey(): string {
-  return (process.env.UGMOV_API_KEY || "").trim();
+  let raw = (process.env.UGMOV_API_KEY || "").trim();
+  raw = raw.replace(/^UGMOV_API_KEY\s*=\s*/i, "").trim();
+  raw = raw.replace(/^Bearer\s+/i, "").trim();
+  if (
+    (raw.startsWith('"') && raw.endsWith('"')) ||
+    (raw.startsWith("'") && raw.endsWith("'"))
+  ) {
+    raw = raw.slice(1, -1).trim();
+  }
+  return raw.replace(/[\r\n]+/g, "").trim();
+}
+
+function isPlaceholderUgmovKey(key: string): boolean {
+  return /^(your[_-]?api[_-]?key|paste[_-]?key[_-]?here|replace[_-]?me|changeme|example)$/i.test(key);
+}
+
+function sanitizeUpstreamText(text: string, apiKey: string): string {
+  let safe = String(text || "").trim();
+  if (apiKey && safe.includes(apiKey)) {
+    safe = safe.split(apiKey).join("[redacted]");
+  }
+  return safe.replace(/\s+/g, " ").slice(0, 180);
+}
+
+async function readUpstreamErrorInfo(
+  upstreamRes: Response,
+  apiKey: string
+): Promise<{ status: number; code: string; message: string; isHtml: boolean }> {
+  const status = upstreamRes.status;
+  const ct = (upstreamRes.headers.get("content-type") || "").toLowerCase();
+  const rawText = await upstreamRes.text().catch(() => "");
+
+  if (ct.includes("application/json") || rawText.trimStart().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(rawText);
+      const code = sanitizeUpstreamText(String(parsed?.code || ""), apiKey);
+      const message = sanitizeUpstreamText(
+        String(parsed?.error || parsed?.message || ""),
+        apiKey
+      );
+      return { status, code, message, isHtml: false };
+    } catch {
+      // fall through to non-JSON handling
+    }
+  }
+
+  const isHtml = ct.includes("text/html") || /<!doctype|<html/i.test(rawText);
+  return {
+    status,
+    code: isHtml && status === 403 ? "SECURITY_SHIELD" : "",
+    message: isHtml
+      ? "UG Mov Security Shield blocked the request."
+      : sanitizeUpstreamText(rawText, apiKey),
+    isHtml,
+  };
 }
 
 async function isAdminCaller(uid: string): Promise<boolean> {
@@ -244,9 +298,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (applyCors(req, res)) return;
 
   const apiKey = getUgmovKey();
-  if (!apiKey) {
+  if (!apiKey || isPlaceholderUgmovKey(apiKey)) {
     return res.status(503).json({
-      error: "UGMOV_API_KEY is not configured in Vercel environment variables.",
+      error: apiKey
+        ? "UGMOV_API_KEY in Vercel is still set to a placeholder value. Replace it with your real key from ugbigbrands.com and redeploy."
+        : "UGMOV_API_KEY is not configured in Vercel environment variables.",
     });
   }
 
@@ -277,7 +333,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         const candidates = buildCatalogCandidates(UGMOV_ORIGIN, feed, query, page, apiKey);
         let payload: any = null;
-        let lastStatus = 0;
+        let authError: { status: number; code: string; message: string; isHtml: boolean } | null = null;
+        let lastError: { status: number; code: string; message: string; isHtml: boolean } | null = null;
 
         for (const candidateUrl of candidates) {
           const upstreamRes = await fetch(candidateUrl, {
@@ -285,29 +342,71 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             headers: {
               Accept: "application/json",
               "x-api-key": apiKey,
+              "User-Agent": "DolphinCinema-Server/1.0",
             },
             signal: AbortSignal.timeout(20000),
           });
-          lastStatus = upstreamRes.status;
           if (!upstreamRes.ok) {
-            await upstreamRes.body?.cancel().catch(() => {});
+            const errInfo = await readUpstreamErrorInfo(upstreamRes, apiKey);
+            lastError = errInfo;
+            if (errInfo.status === 401 || errInfo.code === "INVALID_API_KEY") {
+              authError = errInfo;
+              break;
+            }
+            if (errInfo.status === 403 && !authError) {
+              authError = errInfo;
+            }
             continue;
           }
           const ct = (upstreamRes.headers.get("content-type") || "").toLowerCase();
           if (!ct.includes("application/json")) {
-            await upstreamRes.body?.cancel().catch(() => {});
+            lastError = await readUpstreamErrorInfo(upstreamRes, apiKey);
             continue;
           }
-          payload = await upstreamRes.json().catch(() => null);
-          if (payload) break;
+          const parsed = await upstreamRes.json().catch(() => null);
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            !Array.isArray(parsed) &&
+            (parsed.error || parsed.code) &&
+            collectRawEntries(parsed).length === 0
+          ) {
+            const errInfo = {
+              status: upstreamRes.status,
+              code: sanitizeUpstreamText(String(parsed.code || ""), apiKey),
+              message: sanitizeUpstreamText(String(parsed.error || parsed.message || ""), apiKey),
+              isHtml: false,
+            };
+            lastError = errInfo;
+            if (errInfo.code === "INVALID_API_KEY") {
+              authError = errInfo;
+              break;
+            }
+            continue;
+          }
+          if (parsed) {
+            payload = parsed;
+            break;
+          }
         }
 
         if (!payload) {
+          const detail = authError || lastError;
+          if (authError) {
+            const codePart = authError.code ? ` (${authError.code})` : "";
+            const msgPart = authError.message ? `: ${authError.message}` : "";
+            return res.status(502).json({
+              error: `movapi.ugbigbrands.com returned HTTP ${authError.status}${codePart}${msgPart} Verify UGMOV_API_KEY in Vercel is active for movapi.ugbigbrands.com (no quotes or extra spaces), then redeploy.`,
+              upstream_status: authError.status,
+              upstream_code: authError.code || undefined,
+            });
+          }
           return res.status(502).json({
-            error:
-              lastStatus === 401 || lastStatus === 403
-                ? "UGMOV_API_KEY was rejected by movapi.ugbigbrands.com."
-                : "Could not fetch movies from UG Mov API right now.",
+            error: detail
+              ? `Could not fetch movies from UG Mov API (HTTP ${detail.status}${detail.code ? ` ${detail.code}` : ""}${detail.message ? `: ${detail.message}` : ""}).`
+              : "Could not fetch movies from UG Mov API right now.",
+            upstream_status: detail?.status || undefined,
+            upstream_code: detail?.code || undefined,
           });
         }
 
@@ -377,7 +476,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(403).json({ error: "Stream session expired. Tap Retry to continue watching." });
       }
 
-      const upstreamHeaders: Record<string, string> = {};
+      const upstreamHeaders: Record<string, string> = {
+        "x-api-key": apiKey,
+        "User-Agent": "DolphinCinema-Server/1.0",
+      };
       if (typeof req.headers.range === "string" && req.headers.range.trim()) {
         upstreamHeaders.Range = req.headers.range.trim();
       }
