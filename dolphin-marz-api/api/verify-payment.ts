@@ -2,12 +2,13 @@ import type { VercelRequest, VercelResponse } from "@vercel/node";
 import {
   applyCors,
   marzAmount,
+  marzCurrency,
   marzErrorMessage,
-  marzFetch,
   marzMetadata,
   marzPhone,
   marzReference,
   marzStatus,
+  marzVerifyTransaction,
 } from "./_marzpay";
 import {
   activateVerifiedPayment,
@@ -56,15 +57,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     const effectiveLookup = String(paymentDoc?.marzpay_transaction_id || transactionId || reference).trim();
-    let result = await marzFetch(`transactions/${encodeURIComponent(effectiveLookup)}`, {
-      method: "GET",
-    });
-
-    if (!result.ok && effectiveLookup !== reference) {
-      result = await marzFetch(`transactions/${encodeURIComponent(reference)}`, {
-        method: "GET",
-      });
-    }
+    const result = await marzVerifyTransaction(effectiveLookup, reference);
 
     if (!result.ok) {
       return res.status(result.status >= 400 && result.status < 500 ? result.status : 502).json({
@@ -87,6 +80,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const meta = marzMetadata(result.data);
     const metaUserId = typeof meta.userId === "string" ? meta.userId.trim() : "";
+    const resolvedCurrency = marzCurrency(result.data) || (typeof effectivePaymentDoc?.currency === "string" ? effectivePaymentDoc.currency : null);
+    const resolvedMethod =
+      (typeof effectivePaymentDoc?.payment_method === "string" ? effectivePaymentDoc.payment_method : null) ||
+      (typeof meta.paymentMethod === "string" ? meta.paymentMethod : null);
 
     if (!effectivePaymentDoc) {
       if (!metaUserId || metaUserId !== user.uid) {
@@ -101,6 +98,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         reference: verifiedRef,
         transactionId: transactionId || String(effectivePaymentDoc?.marzpay_transaction_id || "") || null,
         paidAmount: marzAmount(result.data),
+        currency: resolvedCurrency,
+        paymentMethod: resolvedMethod,
         phone: marzPhone(result.data),
         paymentDoc: effectivePaymentDoc,
         fallbackPlan: typeof meta.plan === "string" ? meta.plan : null,
@@ -115,6 +114,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         alreadyActive: activation.alreadyActive,
         plan: activation.plan,
         endDate: activation.endDate,
+        currency: resolvedCurrency,
+        paymentMethod: resolvedMethod,
       });
     }
 
@@ -129,6 +130,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       reference: verifiedRef,
       status,
       activated: false,
+      currency: resolvedCurrency,
+      paymentMethod: resolvedMethod,
     });
   } catch (error: any) {
     const msg = error?.message || "Unable to verify payment status.";
